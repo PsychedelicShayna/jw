@@ -277,3 +277,34 @@ fn directory_diff_reports_an_unusable_temp_directory() {
             .unwrap(),
     );
 }
+
+#[cfg(feature = "eval")]
+#[test]
+fn hybrid_indexes_select_by_size_and_detect_middle_edits() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    for dir in ["a", "b"] {
+        fs::create_dir(root.join(dir)).unwrap();
+        fs::write(root.join(dir).join("small"), vec![1; 131071]).unwrap();
+        fs::write(root.join(dir).join("large"), vec![2; 131072]).unwrap();
+    }
+    for (policy, small, large) in [
+        ("hybrid", "01", "03"),
+        ("hybrid-reverse", "03", "01"),
+        ("hybrid3", "03", "02"),
+    ] {
+        let text = run(root, &["-C", policy, "a"], 0);
+        for (name, tag) in [("a/small", small), ("a/large", large)] {
+            let record = text.lines().find(|s| s.ends_with(name)).unwrap();
+            assert_eq!(&record[..2], tag);
+            assert_eq!(&record[66..], name);
+        }
+        assert_eq!(run(root, &["-C", policy, "-D", "a", "b"], 0), "");
+    }
+    let mut data = vec![2; 131072];
+    data[65536] ^= 1;
+    fs::write(root.join("b/large"), data).unwrap();
+    for policy in ["hybrid", "hybrid-reverse", "hybrid3"] {
+        assert!(run(root, &["-C", policy, "-D", "a", "b"], 1).ends_with(" == large\n"));
+    }
+}

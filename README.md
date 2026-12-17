@@ -106,3 +106,51 @@ See `jw --help` for algorithms and more examples.
 
 Run `cargo test -j4` for the hash and CLI suites, then `cargo clippy -j4 --all-targets -- -D warnings`.
 The CLI tests run the built binary against temporary trees, not your own files.
+
+## Hash evaluation
+
+The optional `eval` feature adds XXH32 and three experimental size policies.
+It does not change `-c`. Every policy reads every byte. The decision depends
+only on size, not worker timing or other files, so two independent walks agree.
+
+| `-C` | Below 128 KiB | 128 KiB and up |
+| --- | --- | --- |
+| `hybrid` | XXH32 | BLAKE3 |
+| `hybrid-reverse` | BLAKE3 | XXH32 |
+| `hybrid3` | BLAKE3 | XXH3-128 |
+
+Experimental records use a two-digit algorithm tag (`01` XXH32, `02` XXH3,
+`03` BLAKE3) and a digest right-padded with zeros to 64 hex digits. Padding
+doesn't add collision resistance. Don't use XXH32 for integrity checks.
+
+With Python 3 and hyperfine, from the repository root:
+
+```sh
+work=$(mktemp -d)
+python3 bench/corpus.py "$work/mixed" --source "$HOME"
+python3 bench/corpus.py "$work/small" --preset small
+python3 bench/corpus.py "$work/large" --preset large
+python3 bench/run.py --results "$work/results" "$work/mixed" "$work/small" "$work/large"
+```
+
+Source mode scans logical sizes on one filesystem, without reading file contents
+or retaining names. It averages equal-count size quantiles, scales them to fit
+`--max-mib` (512 by default) and generates at most `--max-files` (10,000)
+deterministic synthetic files. It models size skew, not directory structure,
+compression or disk latency. A large source still takes time to scan.
+
+Pass any existing trees to `bench/run.py` to measure them directly, or add
+`--baseline /path/to/old/jw` to compare executables. Hyperfine runs the whole
+CLI with output discarded, three warmups and `--runs` timed repetitions
+(default 10). JSON files are numbered in argument order. Use a separate target
+directory and `RUSTFLAGS='-C target-cpu=native'` to try local SIMD optimizations;
+don't distribute that binary to machines with different CPUs.
+
+To profile without overwriting an existing `perf.data`, use a scratch directory:
+
+```sh
+manifest="$PWD/Cargo.toml"
+(cd "$work" && CARGO_BUILD_JOBS=4 CARGO_PROFILE_RELEASE_DEBUG=1 \
+  cargo flamegraph --manifest-path "$manifest" --features eval \
+  -c 'record -F 997 --call-graph dwarf,2048 -e cpu-clock:u' -- -C hybrid3 "$work/large" >/dev/null)
+```
