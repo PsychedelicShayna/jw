@@ -101,3 +101,8 @@ by a UTF-8 path and a newline. The default XXH3-128 digest occupies 32 hex digit
 Paths containing a newline or ending in a carriage return cannot be represented.
 Read failures are errors; check the exit status before keeping a new index.
 See `jw --help` for algorithms and more examples.
+
+## Testing
+
+Run `cargo test -j4` for the hash and CLI suites, then `cargo clippy -j4 --all-targets -- -D warnings`.
+The CLI tests run the built binary against temporary trees, not your own files.
