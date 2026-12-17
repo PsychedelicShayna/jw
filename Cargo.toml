@@ -24,4 +24,5 @@ jwalk = "0.8.1"
 md5 = "0.7.0"
 rayon = "1.10.0"
 sha2 = "0.10.8"
+tempfile = "3"
 xxhash-rust = { version = "0.8.12", features = ["xxh3"] }

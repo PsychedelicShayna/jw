@@ -2,14 +2,11 @@ use clap::parser::ValueSource;
 use clap::{self, value_parser, Arg, ArgAction, Command};
 use jwalk::WalkDir;
 use rayon::iter::*;
+use std::io::{self, BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
-use std::{
-    collections::HashMap,
-    fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Write},
-};
 
+mod diff;
 
 pub mod hashutil;
 use hashutil::*;
@@ -195,144 +192,6 @@ fn run(options: &Options, out: &mut impl Write) -> io::Result<()> {
     out.flush()
 }
 
-fn checksum_diff(
-    algorithm: HashAlgorithm,
-    paths: &[String],
-    bases: &[PathBuf],
-    print_stats: bool,
-) {
-    if paths.len() < 2 {
-        eprintln!("Not enough files to perform a diff; need at least two.");
-        exit(1);
-    }
-
-    // One base for every index, one for all of them, or none at all.
-    let base_for = |i: usize| -> Option<&Path> {
-        match bases.len() {
-            0 => None,
-            1 => Some(bases[0].as_path()),
-            n if n == paths.len() => Some(bases[i].as_path()),
-            n => {
-                eprintln!(
-                    "--relative-to given {} times for {} indexes; give one per index, or one for all.",
-                    n,
-                    paths.len()
-                );
-                exit(1);
-            }
-        }
-    };
-
-    let files: Vec<PathBuf> = paths
-        .iter()
-        .map(|path| {
-            Some(PathBuf::from(path))
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| {
-                    eprintln!("Doesn't exist/not a file: {:?}", path);
-                    exit(1);
-                })
-        })
-        .collect();
-
-    let digest_length: usize = algorithm.digest_size() * 2;
-
-    let read_hashes = |file: &PathBuf, base: Option<&Path>| -> HashMap<String, String> {
-        let parse_line = |line: String| -> Option<(String, String)> {
-            line.split_at_checked(digest_length)
-                .map(|(hash, path)| (index_key(base, path.to_string()), hash.to_string()))
-        };
-
-        let line_reader = BufReader::new(File::open(file).unwrap_or_else(|e| {
-            eprintln!("Failed to open file: {}", e);
-            exit(1);
-        }))
-        .lines()
-        .map_while(Result::ok);
-
-        line_reader.filter_map(parse_line).collect()
-    };
-
-    let base_hashes: HashMap<String, String> = read_hashes(&files[0], base_for(0));
-
-    let subsequent_hash_files: Vec<(HashMap<String, String>, PathBuf)> = files
-        .into_iter()
-        .enumerate()
-        .skip(1)
-        .map(|(i, pb)| (read_hashes(&pb, base_for(i)), pb))
-        .collect();
-
-    let mut discrepancies: usize = 0;
-
-    let mut msg_mismatches: Vec<String> = vec![];
-    let mut msg_missing: Vec<String> = vec![];
-    let mut msg_excess: Vec<String> = vec![];
-
-    for (file_name, base_hash) in &base_hashes {
-        for (other_hashes, hash_file) in &subsequent_hash_files {
-            if let Some(other_hash) = other_hashes.get(file_name) {
-                if *other_hash != *base_hash {
-                    msg_mismatches.push(format!(
-                        "[!({})] {} != {} == {}",
-                        hash_file.display(),
-                        other_hash,
-                        base_hash,
-                        file_name,
-                    ));
-
-                    discrepancies += 1;
-                }
-            } else {
-                msg_missing.push(format!("[-({})] {}", hash_file.display(), file_name));
-                discrepancies += 1;
-            }
-        }
-    }
-
-    for (other_hashes, hash_file) in &subsequent_hash_files {
-        for (file_name, other_hash) in other_hashes {
-            if !base_hashes.contains_key(file_name) {
-                msg_excess.push(format!(
-                    "[+({})] {} {}",
-                    hash_file.display(),
-                    other_hash,
-                    file_name
-                ));
-
-                discrepancies += 1;
-            }
-        }
-    }
-
-    msg_mismatches.sort();
-    msg_missing.sort();
-    msg_excess.sort();
-
-    for msg in msg_mismatches
-        .iter()
-        .chain(msg_missing.iter())
-        .chain(msg_excess.iter())
-    {
-        println!("{}", msg);
-    }
-
-    if print_stats {
-        if discrepancies == 0 {
-            println!("All entries validated without any discrepancies.");
-            exit(0);
-        } else {
-            println!("\nFound {} total discrepancies!", discrepancies);
-            println!(
-                "  {} Mismatching Hashes\n  {} Missing Files\n  {} Excess Files",
-                msg_mismatches.len(),
-                msg_missing.len(),
-                msg_excess.len()
-            );
-            exit(1);
-        }
-    }
-}
-
 fn main() {
     let matches = Command::new("jw")
         .version(env!("CARGO_PKG_VERSION"))
@@ -371,24 +230,14 @@ Stick to Xxh3 and just use -c unless you have a reason to use a different one.")
         .arg(Arg::new("hdiff")
             .long("diff")
             .short('D')
-            .value_names(["file1", "file2"])
+            .value_names(["left", "right"])
             .num_args(1..)
-            .help("Validate hashes from two or more files containing output from `jw --checksum`")
-            .long_help("Validate hashes from two or more files containing output from `jw --checksum`
-The first file will be treated as the \"correct\" one; any discrepant hashes
-in the subseqeunt files will be reported. If entries from the first file are
-missing in the subsequent files, or if the subsequent files have entries not 
-present in the first file, that will be reported as well.
-
-The hash length must be known for -D to parse the input files and separate
-hashes from file paths. A length of 16 is assumed by default as that's how
-long Xxh3 hashes are. If you used a different algorithm however, then you
-must specify the algorithm before -D, e.g. `jw -C sha256 -D file1 file2`
-
-If you stuck with defaults: `jw -c`, then you can just `jw -D file1 file2`
-
-Index files may also follow other options, so `-D a.hf -r /x b.hf -r /y` reads
-the same as `-D a.hf b.hf -r /x -r /y`. See --relative-to for what that does."))
+            .help("Compare two directories or two or more checksum indexes.")
+            .long_help("Compare two directories or two or more checksum indexes.
+Directory pairs are indexed in parallel relative to their own roots, using
+temporary files. Use -C to choose the algorithm, -d to limit depth or -x dot
+to skip hidden entries. For saved indexes, use the same -C as at creation.
+The first input is the reference. Exit status: 0 equal, 1 different, 2 error."))
 
         .arg(Arg::new("relative-to")
             .long("relative-to")
@@ -483,37 +332,6 @@ method to do this will be implemented in the future.")
         Some(ValueSource::CommandLine)
     );
 
-    if let Some(mut checksum_files) = matches.get_many::<String>("hdiff").map(|fp| {
-        fp.into_iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<String>>()
-    }) {
-        // An option between two index files ends -D's own values, so whatever
-        // landed in the positional slot is more index files, in order.
-        if dirs_given {
-            checksum_files.append(&mut walk_dirs);
-        }
-
-        checksum_diff(
-            HashAlgorithm::from(
-                matches
-                    .get_one::<String>("checksum-algo")
-                    .unwrap_or(&"xxh3".to_string()),
-            ),
-            &checksum_files,
-            &bases,
-            *matches.get_one("stats").unwrap_or(&false),
-        );
-        exit(0);
-    }
-
-    // clap swallows `--` as the end-of-options marker, so it can never reach us
-    // as a value; `-` is the sentinel that actually arrives. It may sit among
-    // real directories, and is replaced in place by the lines read from stdin.
-    if let Some(at) = walk_dirs.iter().position(|s| s == "-") {
-        walk_dirs.splice(at..=at, read_stdin());
-    }
-
     let exclude_flags = matches.get_many::<String>("exclude").map_or(0, |flags| {
         flags
             .into_iter()
@@ -533,6 +351,43 @@ method to do this will be implemented in the future.")
         matches.value_source("checksum-algo"),
         Some(ValueSource::CommandLine)
     );
+    let algorithm = HashAlgorithm::from(matches.get_one::<String>("checksum-algo").unwrap());
+    let mut options = Options {
+        live_print: matches.get_flag("live-print"),
+        exclude: exclude_flags,
+        checksum: None,
+        silent: matches.get_flag("silent"),
+        depth: *matches.get_one("depth").unwrap(),
+        directories: Vec::new(),
+        print_stats: matches.get_flag("stats"),
+        relative_to: None,
+    };
+    if let Some(mut checksum_files) = matches.get_many::<String>("hdiff").map(|fp| {
+        fp.into_iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<String>>()
+    }) {
+        // An option between two index files ends -D's own values, so whatever
+        // landed in the positional slot is more index files, in order.
+        if dirs_given {
+            checksum_files.append(&mut walk_dirs);
+        }
+
+        match diff::compare(&options, &algorithm, &checksum_files, &bases) {
+            Ok(equal) => exit(i32::from(!equal)),
+            Err(err) => {
+                eprintln!("jw: {err}");
+                exit(2);
+            }
+        }
+    }
+
+    // clap swallows `--` as the end-of-options marker, so it can never reach us
+    // as a value; `-` is the sentinel that actually arrives. It may sit among
+    // real directories, and is replaced in place by the lines read from stdin.
+    if let Some(at) = walk_dirs.iter().position(|s| s == "-") {
+        walk_dirs.splice(at..=at, read_stdin());
+    }
 
     let relative_to: Option<PathBuf> = match bases.len() {
         0 => None,
@@ -568,21 +423,9 @@ method to do this will be implemented in the future.")
         }
     }
 
-    let options = Options {
-        live_print: *matches.get_one::<bool>("live-print").unwrap_or(&false),
-        exclude: exclude_flags,
-        checksum: checksum_mode.then(|| {
-            matches
-                .get_one::<String>("checksum-algo")
-                .map(HashAlgorithm::from)
-                .unwrap_or(HashAlgorithm::Xxh3)
-        }),
-        silent: *matches.get_one::<bool>("silent").unwrap_or(&false),
-        depth: *matches.get_one("depth").unwrap_or(&0),
-        directories: walk_dirs,
-        print_stats: *matches.get_one("stats").unwrap_or(&false),
-        relative_to,
-    };
+    options.directories = walk_dirs;
+    options.relative_to = relative_to;
+    options.checksum = checksum_mode.then_some(algorithm);
 
     let result = if options.live_print {
         run(&options, &mut io::stdout())

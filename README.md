@@ -54,6 +54,10 @@ https://github.com/user-attachments/assets/9d959641-2fcd-41bc-b397-2d7098d59174
 
 ## Diffing two copies of the same tree
 
+For a one-off comparison, run `jw -s -D /mnt/backup1 /mnt/backup2`. Both directories are indexed concurrently into private temporary files in the OS temp directory. Each root is removed before comparison, so `photos/cat.jpg` matches across roots. Temporary files close automatically, including on errors. Use `-C blake3`, `-d N` or `-x dot` to control both walks. Don't mix directories with saved indexes or supply `-r` for directory pairs.
+
+The first operand is the reference. `!` means changed, `-` missing and `+` extra. `-S` hides details; `-s` adds totals. Exit status is 0 for equal, 1 for differences, 2 on diff errors.
+
 An index entry is identified by its path, and `jw` records paths exactly the way you typed them. That's fine when you're re-checking the same directory later, but it falls apart the moment you want to compare two copies of the same data living under different roots: `/mnt/backup1/photos/cat.jpg` and `/mnt/backup2/photos/cat.jpg` are the same bytes, but `--diff` has no way to tell, so every single entry gets reported as missing on one side and excess on the other.
 
 The old answer was to `cd` into each tree and index `.`, so both came out as `./photos/cat.jpg`. `--relative-to` (`-r`) is that, without the `cd`: it makes `jw` behave as if the given path were the current directory.
