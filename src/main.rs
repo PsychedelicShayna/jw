@@ -222,7 +222,12 @@ if you want to use a different algorithm, use --checksum-with (-C) instead."))
         .arg(Arg::new("checksum-algo")
             .long("checksum-with")
             .short('C')
-            .value_parser(["xxh3", "blake3", "sha224", "sha256", "sha384", "sha512", "md5"])
+            .value_parser(["xxh3", "blake3", "sha224", "sha256", "sha384", "sha512", "md5",
+                #[cfg(feature = "eval")] "xxh32",
+                #[cfg(feature = "eval")] "hybrid",
+                #[cfg(feature = "eval")] "hybrid-reverse",
+                #[cfg(feature = "eval")] "hybrid3",
+            ])
             .default_value("xxh3")
             .ignore_case(true)
             .value_name("algorithm")

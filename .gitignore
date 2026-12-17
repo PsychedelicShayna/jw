@@ -4,6 +4,8 @@ build/
 .test
 !src/
 !src/*.rs
+!bench/
+!bench/*.py
 !tests/
 !tests/*.rs
 !Cargo.toml

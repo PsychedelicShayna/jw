@@ -10,6 +10,14 @@ use xxhash_rust::xxh3::{xxh3_128, Xxh3Default};
 pub enum HashAlgorithm {
     Xxh3,
     Blake3,
+    #[cfg(feature = "eval")]
+    Xxh32,
+    #[cfg(feature = "eval")]
+    Hybrid,
+    #[cfg(feature = "eval")]
+    HybridReverse,
+    #[cfg(feature = "eval")]
+    Hybrid3,
     Sha224,
     Sha256,
     Sha384,
@@ -22,6 +30,10 @@ impl HashAlgorithm {
         match self {
             Self::Xxh3 => 16,
             Self::Blake3 => 32,
+            #[cfg(feature = "eval")]
+            Self::Xxh32 => 4,
+            #[cfg(feature = "eval")]
+            Self::Hybrid | Self::HybridReverse | Self::Hybrid3 => 33,
             Self::Sha224 => 28,
             Self::Sha256 => 32,
             Self::Sha384 => 48,
@@ -36,6 +48,14 @@ impl From<&String> for HashAlgorithm {
         match s.to_lowercase().as_str() {
             "xxh3" => Self::Xxh3,
             "blake3" => Self::Blake3,
+            #[cfg(feature = "eval")]
+            "xxh32" => Self::Xxh32,
+            #[cfg(feature = "eval")]
+            "hybrid" => Self::Hybrid,
+            #[cfg(feature = "eval")]
+            "hybrid-reverse" => Self::HybridReverse,
+            #[cfg(feature = "eval")]
+            "hybrid3" => Self::Hybrid3,
             "sha224" => Self::Sha224,
             "sha256" => Self::Sha256,
             "sha384" => Self::Sha384,
@@ -54,6 +74,24 @@ thread_local! {
 }
 
 pub fn hash_file(algorithm: &HashAlgorithm, path: &Path) -> io::Result<String> {
+    let mapped_threshold = match algorithm {
+        HashAlgorithm::Blake3 => Some(BLAKE3_CHUNK_SIZE as u64),
+        #[cfg(feature = "eval")]
+        HashAlgorithm::Hybrid => Some(BLAKE3_CHUNK_SIZE as u64),
+        #[cfg(feature = "eval")]
+        HashAlgorithm::Hybrid3 => Some(64 * 1024 * 1024),
+        _ => None,
+    };
+    if let Some(limit) = mapped_threshold {
+        if path.metadata()?.len() >= limit {
+            let digest = blake3::Hasher::new().update_mmap_rayon(path)?.finalize();
+            #[cfg(feature = "eval")]
+            if !matches!(algorithm, HashAlgorithm::Blake3) {
+                return Ok(format!("03{}", digest.to_hex()));
+            }
+            return Ok(hex(digest.as_bytes()));
+        }
+    }
     let mut file = File::open(path)?;
     BUFFER.with(|slot| {
         // Rayon may run another file hash on this worker during update_rayon.
@@ -61,25 +99,87 @@ pub fn hash_file(algorithm: &HashAlgorithm, path: &Path) -> io::Result<String> {
         let mut buffer = slot.take();
         let size = match algorithm {
             HashAlgorithm::Blake3 => BLAKE3_CHUNK_SIZE,
+            #[cfg(feature = "eval")]
+            HashAlgorithm::Hybrid | HashAlgorithm::HybridReverse | HashAlgorithm::Hybrid3 => {
+                BLAKE3_CHUNK_SIZE
+            }
             _ => CHUNK_SIZE,
         };
         if buffer.len() < size {
             buffer.resize(size, 0);
         }
-        let result = hash_reader(algorithm, &mut file, &mut buffer[..size]);
+        let result = hash_open_file(algorithm, &mut file, &mut buffer[..size]);
         slot.set(buffer);
         result
     })
 }
 
+fn hash_open_file(
+    algorithm: &HashAlgorithm,
+    file: &mut File,
+    buffer: &mut [u8],
+) -> io::Result<String> {
+    let first = read_chunk(file, buffer)?;
+    // Only query metadata after filling the buffer: most files need no stat.
+    if first == buffer.len()
+        && matches!(algorithm, HashAlgorithm::Xxh3)
+        && file.metadata()?.len() >= 128 * 1024 * 1024
+    {
+        // As with BLAKE3's mapped path, input files must remain stable during
+        // indexing. Use the opened descriptor rather than looking up the path again.
+        let map = unsafe { memmap2::Mmap::map(&*file)? };
+        return Ok(hex(&xxh3_128(&map).to_ne_bytes()));
+    }
+    finish_hash(algorithm, file, buffer, first)
+}
+
+#[cfg(test)]
 fn hash_reader(
     algorithm: &HashAlgorithm,
     reader: &mut impl Read,
     buffer: &mut [u8],
 ) -> io::Result<String> {
     let first = read_chunk(reader, buffer)?;
+    finish_hash(algorithm, reader, buffer, first)
+}
+
+fn finish_hash(
+    algorithm: &HashAlgorithm,
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    first: usize,
+) -> io::Result<String> {
+    // Decide from bytes already read, never from discovery order or worker load.
+    #[cfg(feature = "eval")]
+    let selected = match algorithm {
+        HashAlgorithm::Hybrid if first < CHUNK_SIZE => &HashAlgorithm::Xxh32,
+        HashAlgorithm::Hybrid3 if first >= CHUNK_SIZE => &HashAlgorithm::Xxh3,
+        HashAlgorithm::HybridReverse if first >= CHUNK_SIZE => &HashAlgorithm::Xxh32,
+        HashAlgorithm::Hybrid | HashAlgorithm::HybridReverse | HashAlgorithm::Hybrid3 => {
+            &HashAlgorithm::Blake3
+        }
+        _ => algorithm,
+    };
+    #[cfg(not(feature = "eval"))]
+    let selected = algorithm;
     let input = &buffer[..first];
-    let digest = match algorithm {
+    let digest = match selected {
+        #[cfg(feature = "eval")]
+        HashAlgorithm::Hybrid | HashAlgorithm::HybridReverse | HashAlgorithm::Hybrid3 => {
+            unreachable!()
+        }
+        #[cfg(feature = "eval")]
+        HashAlgorithm::Xxh32 => {
+            use xxhash_rust::xxh32::{xxh32, Xxh32};
+            let value = if first < buffer.len() {
+                xxh32(input, 0)
+            } else {
+                let mut state = Xxh32::new(0);
+                feed(reader, buffer, first, |chunk| state.update(chunk))?;
+                state.digest()
+            };
+            hex(&value.to_be_bytes())
+        }
         // jw manifests store the native-endian bytes, not the numeric hex value.
         HashAlgorithm::Xxh3 if first < buffer.len() => hex(&xxh3_128(input).to_ne_bytes()),
         HashAlgorithm::Xxh3 => {
@@ -112,6 +212,18 @@ fn hash_reader(
             hex(&hasher.compute().0)
         }
     };
+    #[cfg(feature = "eval")]
+    if matches!(
+        algorithm,
+        HashAlgorithm::Hybrid | HashAlgorithm::HybridReverse | HashAlgorithm::Hybrid3
+    ) {
+        let tag = match selected {
+            HashAlgorithm::Xxh32 => "01",
+            HashAlgorithm::Xxh3 => "02",
+            _ => "03",
+        };
+        return Ok(format!("{tag}{digest:0<64}"));
+    }
     Ok(digest)
 }
 
