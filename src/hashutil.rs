@@ -196,6 +196,22 @@ mod tests {
     }
 
     #[test]
+    fn blake3_parallel_chunks_and_serial_tails_match_one_shot_hashes() {
+        let chunk = BLAKE3_CHUNK_SIZE;
+        let mut input = vec![0; 2 * chunk + 17];
+        for (i, block) in input.chunks_mut(4093).enumerate() {
+            block[0] = i as u8;
+        }
+        let mut buffer = vec![0; chunk];
+        for len in [0, chunk - 1, chunk, chunk + 1, input.len()] {
+            let mut bytes = &input[..len];
+            let expected = blake3::hash(bytes).to_hex();
+            let hash = hash_reader(&HashAlgorithm::Blake3, &mut bytes, &mut buffer).unwrap();
+            assert_eq!(hash, expected.as_str());
+        }
+    }
+
+    #[test]
     fn xxh3_preserves_native_byte_order_across_the_streaming_boundary() {
         let input = vec![0xa5; CHUNK_SIZE + 1];
         let mut buffer = vec![0; CHUNK_SIZE];
