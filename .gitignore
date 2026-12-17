@@ -3,6 +3,7 @@ target/
 build/
 .test
 !src/
+!src/*.rs
 !tests/
 !tests/*.rs
 !Cargo.toml
