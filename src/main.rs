@@ -13,13 +13,11 @@ use hashutil::*;
 
 /// Paths from stdin, one per line. Whole lines, so paths with spaces survive;
 /// blank lines are skipped.
-fn read_stdin() -> Vec<String> {
+fn read_stdin() -> io::Result<Vec<String>> {
     std::io::stdin()
         .lock()
         .lines()
-        .map_while(Result::ok)
-        .map(|line| line.trim_end_matches(['\r', '\n']).to_string())
-        .filter(|line| !line.is_empty())
+        .filter(|line| !matches!(line, Ok(s) if s.is_empty()))
         .collect()
 }
 
@@ -54,7 +52,8 @@ fn traverse(options: &Options, out: &mut impl Write) -> io::Result<()> {
     for dir in &options.directories {
         let mut counts = [0usize; 3];
         let mut paths = Vec::new();
-        for entry in walk(Path::new(dir), options).into_iter().flatten() {
+        for entry in walk(Path::new(dir), options) {
+            let entry = entry.map_err(io::Error::other)?;
             if options.print_stats || options.exclude & !EXCLUDE_HIDDEN != 0 {
                 let kind = entry.file_type();
                 let kind = if kind.is_symlink() {
@@ -159,7 +158,14 @@ fn write_index(
             .into_os_string()
             .into_string()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 index path"))?;
-        writeln!(out, "{digest}{}", relativize(base, &path))
+        let recorded = relativize(base, &path);
+        if recorded.contains('\n') || recorded.ends_with('\r') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cannot represent path {recorded:?} in a line-based index"),
+            ));
+        }
+        writeln!(out, "{digest}{recorded}")
     };
     if options.live_print && !options.silent {
         return files.par_bridge().try_for_each(|file| {
@@ -220,12 +226,7 @@ if you want to use a different algorithm, use --checksum-with (-C) instead."))
             .default_value("xxh3")
             .ignore_case(true)
             .value_name("algorithm")
-            .default_value("xxh3")
-            .help("Performs --checksum but with the specified hashing algorithm.")
-            .long_help("Performs --checksum but with the specified hashing algorithm.
-If another argument changes the operating mode of the program, e.g. --diff, then
-the algorithm specified will only be stored, and no checksum will be performed.
-Stick to Xxh3 and just use -c unless you have a reason to use a different one."))
+            .help("Select the algorithm for checksums or comparisons (default: XXH3-128)."))
 
         .arg(Arg::new("hdiff")
             .long("diff")
@@ -289,6 +290,8 @@ match those. Spell the base the way you spell the directories."))
             .long("exclude")
             .short('x')
             .value_parser(["files", "dirs", "dot", "other"])
+            .ignore_case(true)
+            .action(ArgAction::Append)
             .value_name("t1,t2")
             .value_delimiter(',')
             .help("Exclude one or more types of entries, separated by comma.")
@@ -304,12 +307,7 @@ match those. Spell the base the way you spell the directories."))
             .long("stats")
             .short('s')
             .action(ArgAction::SetTrue)
-            .help("Count the number of files, dirs, and other entries, and print at the end.")
-            .long_help("Count the number of files, dirs, and other entries, and print at the end.
-This will decrease performance. This will cause a significant slowdown
-and is primarily here for debugging or benchmarking. A more efficient
-method to do this will be implemented in the future.")
-            )
+            .help("Show entry counts after traversal or a summary after comparison."))
 
         .arg(Arg::new("directories")
             .default_value(".")
@@ -324,7 +322,7 @@ method to do this will be implemented in the future.")
 
     let mut walk_dirs: Vec<String> = matches
         .get_many::<String>("directories")
-        .map(|dirs| dirs.into_iter().map(|s| s.to_string()).collect())
+        .map(|dirs| dirs.cloned().collect())
         .expect("No directories provided!");
 
     let dirs_given = matches!(
@@ -333,15 +331,13 @@ method to do this will be implemented in the future.")
     );
 
     let exclude_flags = matches.get_many::<String>("exclude").map_or(0, |flags| {
-        flags
-            .into_iter()
-            .fold(0, |acc, flag| match flag.to_lowercase().as_str() {
-                "files" => acc | EXCLUDE_FILES,
-                "dirs" => acc | EXCLUDE_DIRS,
-                "dot" => acc | EXCLUDE_HIDDEN,
-                "other" => acc | EXCLUDE_OTHER,
-                _ => acc,
-            })
+        flags.fold(0, |acc, flag| match flag.to_lowercase().as_str() {
+            "files" => acc | EXCLUDE_FILES,
+            "dirs" => acc | EXCLUDE_DIRS,
+            "dot" => acc | EXCLUDE_HIDDEN,
+            "other" => acc | EXCLUDE_OTHER,
+            _ => acc,
+        })
     });
 
     let checksum_mode = matches!(
@@ -362,11 +358,10 @@ method to do this will be implemented in the future.")
         print_stats: matches.get_flag("stats"),
         relative_to: None,
     };
-    if let Some(mut checksum_files) = matches.get_many::<String>("hdiff").map(|fp| {
-        fp.into_iter()
-            .map(|s| s.to_string())
-            .collect::<Vec<String>>()
-    }) {
+    if let Some(mut checksum_files) = matches
+        .get_many::<String>("hdiff")
+        .map(|fp| fp.cloned().collect::<Vec<String>>())
+    {
         // An option between two index files ends -D's own values, so whatever
         // landed in the positional slot is more index files, in order.
         if dirs_given {
@@ -386,7 +381,15 @@ method to do this will be implemented in the future.")
     // as a value; `-` is the sentinel that actually arrives. It may sit among
     // real directories, and is replaced in place by the lines read from stdin.
     if let Some(at) = walk_dirs.iter().position(|s| s == "-") {
-        walk_dirs.splice(at..=at, read_stdin());
+        if walk_dirs[at + 1..].iter().any(|dir| dir == "-") {
+            eprintln!("jw: stdin can only be read once; give '-' once.");
+            exit(2);
+        }
+        let paths = read_stdin().unwrap_or_else(|err| {
+            eprintln!("jw: stdin: {err}");
+            exit(2);
+        });
+        walk_dirs.splice(at..=at, paths);
     }
 
     let relative_to: Option<PathBuf> = match bases.len() {
@@ -394,7 +397,7 @@ method to do this will be implemented in the future.")
         1 => bases.into_iter().next(),
         n => {
             eprintln!("--relative-to given {} times; an index has one base.", n);
-            exit(1);
+            exit(2);
         }
     };
 
@@ -403,7 +406,7 @@ method to do this will be implemented in the future.")
         // silent no-op. Say so instead of pretending it did something.
         if !checksum_mode {
             eprintln!("--relative-to requires --checksum (-c) or --checksum-with (-C).");
-            exit(1);
+            exit(2);
         }
 
         // Relative directories resolve under the base, so they are always inside
@@ -419,7 +422,7 @@ method to do this will be implemented in the future.")
                 "--relative-to {:?} is not an ancestor of {:?}; both must be spelled the same way (no canonicalization is performed).",
                 base, outside
             );
-            exit(1);
+            exit(2);
         }
     }
 

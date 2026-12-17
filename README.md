@@ -82,106 +82,22 @@ Everything is lexical. Nothing is canonicalized, because jwalk records paths spe
 
 ## Usage
 
+```sh
+jw [OPTIONS] [directories]...
+jw -x dirs,dot -d 2 src tests    # files up to two levels down
+printf 'src\ntests\n' | jw -     # one root per line, spaces preserved
+jw -Ss .                         # counts only
+jw -C blake3 . > ../tree.hf     # keep the index outside the tree
+jw -C blake3 -D ../tree.hf ../other.hf
+jw -D left right
 ```
-A CLI frontend to jwalk for blazingly fast filesystem traversal!
 
-Usage: jw [OPTIONS] [directories]...
+`-x` accepts `files`, `dirs`, `other` and `dot`, repeated or comma-separated.
+Only `dot` prunes hidden trees during indexing. `-l` prints live; `-S` suppresses
+entries even with `-l`. `-s` gives traversal or comparison totals.
 
-Arguments:
-  [directories]...
-          The target directories to traverse, can be multiple. Use - to read paths from stdin, one per line.
-          
-          [default: .]
-
-Options:
-  -l, --live
-          Display results in realtime, rather than collecting first and displaying later.
-          This will result in a significant drop in performance due to the constant terminal output.
-
-  -c, --checksum
-          Generate an index of file hashes and their associated file names, and print it.
-          The algorithm used by default is Xxh3, which is the recommended choice. Though
-          if you want to use a different algorithm, use --checksum-with (-C) instead.
-
-  -C, --checksum-with <algorithm>
-          Performs --checksum but with the specified hashing algorithm.
-          If another argument changes the operating mode of the program, e.g. --diff, then
-          the algorithm specified will only be stored, and no checksum will be performed.
-          Stick to Xxh3 and just use -c unless you have a reason to use a different one.
-          
-          [default: xxh3]
-          [possible values: xxh3, blake3, sha224, sha256, sha384, sha512, md5]
-
-  -D, --diff <file1> <file2>...
-          Validate hashes from two or more files containing output from `jw --checksum`
-          The first file will be treated as the "correct" one; any discrepant hashes
-          in the subseqeunt files will be reported. If entries from the first file are
-          missing in the subsequent files, or if the subsequent files have entries not 
-          present in the first file, that will be reported as well.
-          
-          The hash length must be known for -D to parse the input files and separate
-          hashes from file paths. A length of 16 is assumed by default as that's how
-          long Xxh3 hashes are. If you used a different algorithm however, then you
-          must specify the algorithm before -D, e.g. `jw -C sha256 -D file1 file2`
-          
-          If you stuck with defaults: `jw -c`, then you can just `jw -D file1 file2`
-          
-          Index files may also follow other options, so `-D a.hf -r /x b.hf -r /y` reads
-          the same as `-D a.hf b.hf -r /x -r /y`. See --relative-to for what that does.
-
-  -r, --relative-to <path>
-          Behave as if this were the current directory, without cd'ing there.
-          An index entry is identified by its path, so two trees indexed from different
-          places never line up under --diff; every entry looks new on both sides even when
-          the bytes are identical. The fix used to be cd'ing into each root and indexing `.`
-          so both recorded `./sub/file`. --relative-to does that without the cd:
-          
-            jw -c -r /mnt/backup1 > a.hf        # records ./sub/file, as `cd /mnt/backup1; jw -c` would
-            jw -c -r /mnt/backup2 > b.hf
-            jw -s -D a.hf b.hf
-          
-          With --checksum, directories default to `.` and relative ones resolve under the
-          base, exactly as they would from a shell sitting there. An absolute directory is
-          walked as typed and must sit under the base; it is recorded with the base removed.
-          
-          With --diff, the base is instead removed from the entries of an index that was
-          written with absolute paths, so old indexes diff without being rewritten. Give it
-          once to apply to every index, or once per index in order:
-          
-            jw -c /mnt/backup1 > a.hf           # entries are /mnt/backup1/sub/file
-            jw -c /mnt/backup2 > b.hf
-            jw -s -D a.hf b.hf -r /mnt/backup1 -r /mnt/backup2
-          
-          A leading `./` is ignored when comparing, so an index taken by cd'ing in, one
-          taken with -r, and an absolute one paired with -r under --diff all agree.
-          
-          Everything is lexical. Nothing is canonicalized, because jwalk records paths
-          spelled exactly the way the root was typed, symlinks and all (walking `link`
-          records `link/f`, not `real/f`), and resolving the base would leave it unable to
-          match those. Spell the base the way you spell the directories.
-
-  -d, --depth <limit>
-          The recursion depth limit. Setting this to 1 effectively disables recursion.
-          
-          [default: 0]
-
-  -x, --exclude <t1,t2>
-          Exclude one or more types of entries, separated by comma.
-          
-          [possible values: files, dirs, dot, other]
-
-  -S, --silent
-          Suppress output, useful for benchmarking, or just counting files via --stats
-
-  -s, --stats
-          Count the number of files, dirs, and other entries, and print at the end.
-          This will decrease performance. This will cause a significant slowdown
-          and is primarily here for debugging or benchmarking. A more efficient
-          method to do this will be implemented in the future.
-
-  -h, --help
-          Print help (see a summary with '-h')
-
-  -V, --version
-          Print version
-```
+Index records contain a fixed-width lowercase hex digest followed immediately
+by a UTF-8 path and a newline. The default XXH3-128 digest occupies 32 hex digits.
+Paths containing a newline or ending in a carriage return cannot be represented.
+Read failures are errors; check the exit status before keeping a new index.
+See `jw --help` for algorithms and more examples.
