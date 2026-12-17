@@ -7,11 +7,10 @@ use std::process::exit;
 use std::{
     collections::HashMap,
     fs::File,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader, BufWriter, Write},
 };
 
 
-#[macro_use]
 pub mod hashutil;
 use hashutil::*;
 
@@ -44,199 +43,156 @@ struct Options {
     relative_to: Option<PathBuf>,
 }
 
-fn traverse(options: Options) {
-    let exclude = options.exclude;
-
-    for dir in options.directories {
-        let max_depth = if options.depth == 0 {
+fn walk(root: &Path, options: &Options) -> WalkDir {
+    WalkDir::new(root)
+        .skip_hidden(options.exclude & EXCLUDE_HIDDEN != 0)
+        .max_depth(if options.depth == 0 {
             usize::MAX
         } else {
             options.depth
-        };
+        })
+}
 
-        let walker = WalkDir::new(dir)
-            .skip_hidden((options.exclude & EXCLUDE_HIDDEN) != 0)
-            .max_depth(max_depth)
-            .into_iter()
-            .filter_map(|entry| {
-                entry.ok().and_then(|e| {
-                    let path = e.path();
-                    (!((exclude & EXCLUDE_DIRS != 0 && path.is_dir())
-                        || (exclude & EXCLUDE_FILES != 0 && path.is_file())
-                        || (exclude & EXCLUDE_OTHER != 0 && (!path.is_dir() && !path.is_file()))))
-                    .then_some(e)
-                })
-            });
-
-        let mut file_count: usize = 0;
-        let mut dir_count: usize = 0;
-        let mut other_count: usize = 0;
-
-        // The choice to repeat myself by nesting the same for loop under
-        // several branches, rather than putting those branches into the
-        // for loop is a deliberate one. Applying DRY to everything will
-        // result in shittier code in some scenarios. Apply DRY where it
-        // makes sense. In this case, it would reduce performance of each
-        // iteration at a rate of O(N). For what? A handful of fewer lines?
-        if options.live_print {
-            if options.print_stats {
-                for entry in walker {
-                    let path = entry.path();
-
-                    if path.is_file() {
-                        file_count += 1;
-                    } else if path.is_dir() {
-                        dir_count += 1;
-                    } else {
-                        other_count += 1;
-                    }
-
-                    println!("{}", path.display());
-                }
-            } else {
-                for entry in walker {
-                    println!("{}", entry.path().display());
-                }
-            }
-        } else {
-            let results = walker.collect::<Vec<_>>();
-
-            if options.print_stats {
-                if options.silent {
-                    for entry in results {
-                        let path = entry.path();
-
-                        if path.is_file() {
-                            file_count += 1;
-                        } else if path.is_dir() {
-                            dir_count += 1;
-                        } else {
-                            other_count += 1;
-                        }
-                    }
+fn traverse(options: &Options, out: &mut impl Write) -> io::Result<()> {
+    for dir in &options.directories {
+        let mut counts = [0usize; 3];
+        let mut paths = Vec::new();
+        for entry in walk(Path::new(dir), options).into_iter().flatten() {
+            if options.print_stats || options.exclude & !EXCLUDE_HIDDEN != 0 {
+                let kind = entry.file_type();
+                let kind = if kind.is_symlink() {
+                    entry.path().metadata().map_or(kind, |m| m.file_type())
                 } else {
-                    for entry in results {
-                        let path = entry.path();
-
-                        if path.is_file() {
-                            file_count += 1;
-                        } else if path.is_dir() {
-                            dir_count += 1;
-                        } else {
-                            other_count += 1;
-                        }
-
-                        println!("{}", entry.path().display());
-                    }
+                    kind
+                };
+                let (slot, flag) = if kind.is_file() {
+                    (0, EXCLUDE_FILES)
+                } else if kind.is_dir() {
+                    (1, EXCLUDE_DIRS)
+                } else {
+                    (2, EXCLUDE_OTHER)
+                };
+                if options.exclude & flag != 0 {
+                    continue;
                 }
-            } else if !options.silent {
-                for entry in results {
-                    println!("{}", entry.path().display());
+                counts[slot] += 1;
+            }
+            if !options.silent {
+                if options.live_print {
+                    writeln!(out, "{}", entry.path().display())?;
+                } else {
+                    paths.push(entry);
                 }
             }
         }
-
+        for entry in paths {
+            writeln!(out, "{}", entry.path().display())?;
+        }
         if options.print_stats {
-            println!(
+            writeln!(
+                out,
                 "\nCounted {} files, {} directories, and {} misc entries.",
-                file_count, dir_count, other_count,
-            );
+                counts[0], counts[1], counts[2]
+            )?;
         }
     }
+    Ok(())
 }
 
 /// A base given as a virtual cwd, in the form the string maths below want:
 /// no trailing slash, so `base + "/"` is the exact prefix a child carries.
 fn base_str(base: &Path) -> &str {
     let s = base.to_str().expect("non-UTF-8 --relative-to");
-    if s.len() > 1 { s.trim_end_matches('/') } else { s }
+    s.trim_end_matches('/')
 }
 
 /// What `cd base && jw <path-as-seen-from-there>` would have printed for a
 /// path jwalk produced while walking from outside. Purely textual: jwalk
 /// spells paths exactly the way the root was typed, symlinks and all, so
 /// canonicalizing would leave this unable to match anything.
-fn relativize(base: Option<&Path>, path: String) -> String {
-    let Some(base) = base else { return path };
-    let base = base_str(base);
-
-    match path.strip_prefix(base) {
-        Some(rest) if rest.starts_with('/') && rest.len() > 1 => rest[1..].to_string(),
-        _ => path,
-    }
+fn relativize<'a>(base: Option<&Path>, path: &'a str) -> &'a str {
+    base.and_then(|b| path.strip_prefix(base_str(b)))
+        .and_then(|s| s.strip_prefix('/'))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
 }
 
 /// Index entries have to key identically however the index was taken, so a
 /// leading `./` (what walking `.` produces) is dropped once the base is gone.
 fn index_key(base: Option<&Path>, path: String) -> String {
-    let path = relativize(base, path);
-    path.strip_prefix("./").map(str::to_string).unwrap_or(path)
+    let key = relativize(base, &path);
+    let key = key.strip_prefix("./").unwrap_or(key);
+    if key.len() == path.len() {
+        path
+    } else {
+        key.to_owned()
+    }
 }
 
-fn checksum_rayon(options: &Options, algorithm: &HashAlgorithm) {
-    let relative_to: Option<&Path> = options.relative_to.as_deref();
-
-    // What gets hashed is the path jwalk hands us; what gets *recorded* is
-    // what the same walk would have printed with the base as cwd.
-    let relativize = |path: String| relativize(relative_to, path);
-
-    for dir in &options.directories {
-        let max_depth = if options.depth == 0 {
-            usize::MAX
-        } else {
-            options.depth
+fn write_index(
+    root: &Path,
+    base: Option<&Path>,
+    options: &Options,
+    algorithm: &HashAlgorithm,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let files = walk(root, options).into_iter().filter_map(|entry| {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => return Some(Err(io::Error::other(err))),
         };
-
-        // A relative directory is relative to the virtual cwd, so it is walked
-        // from under the base; an absolute one is walked as typed.
-        let root: PathBuf = match relative_to {
-            Some(base) if !Path::new(dir).is_absolute() => base.join(dir),
-            _ => PathBuf::from(dir),
-        };
-
-        let walker = WalkDir::new(root)
-            .skip_hidden((options.exclude & EXCLUDE_HIDDEN) != 0)
-            .max_depth(max_depth)
-            .into_iter()
-            .par_bridge()
-            .filter_map(|e| {
-                e.ok().and_then(|e| {
-                    e.path()
-                        .is_file()
-                        .then_some(e.path().to_str())
-                        .flatten()
-                        .map(str::to_string)
-                })
-            });
-
-        let hashes: Vec<(String, String)> = if options.live_print {
-            walker
-                .filter_map(|file_path| {
-                    hash_file!(algorithm, &file_path)
-                        .map(|hash| {
-                            let recorded = relativize(file_path);
-                            println!("{}{}", hash, recorded);
-                            (recorded, hash)
-                        })
-                        .ok()
-                })
-                .collect()
-        } else {
-            walker
-                .filter_map(|file_path| {
-                    hash_file!(algorithm, &file_path)
-                        .map(|hash| (relativize(file_path), hash))
-                        .ok()
-                })
-                .collect()
-        };
-
-        if !options.silent && !options.live_print {
-            for (file_path, hash) in hashes {
-                println!("{}{}", hash, file_path);
-            }
+        let kind = entry.file_type();
+        if !kind.is_file() && !kind.is_symlink() {
+            return None;
         }
+        let path = entry.path();
+        if kind.is_symlink() && !path.is_file() {
+            return None;
+        }
+        Some(Ok(path))
+    });
+    let hash = |path: io::Result<PathBuf>| {
+        let path = path?;
+        let digest = hash_file(algorithm, &path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        Ok::<_, io::Error>((path, digest))
+    };
+    let emit = |out: &mut dyn Write, (path, digest): (PathBuf, String)| {
+        let path = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 index path"))?;
+        writeln!(out, "{digest}{}", relativize(base, &path))
+    };
+    if options.live_print && !options.silent {
+        return files.par_bridge().try_for_each(|file| {
+            let result = hash(file)?;
+            emit(&mut io::stdout().lock(), result)
+        });
     }
+    let files = files.collect::<io::Result<Vec<_>>>()?;
+    let hashes = files.into_par_iter().map(|path| hash(Ok(path)));
+    if options.silent {
+        return hashes.try_for_each(|result| result.map(drop));
+    }
+    let results = hashes.collect::<io::Result<Vec<_>>>()?;
+    for result in results {
+        emit(out, result)?;
+    }
+    Ok(())
+}
+
+fn run(options: &Options, out: &mut impl Write) -> io::Result<()> {
+    if let Some(algorithm) = &options.checksum {
+        let base = options.relative_to.as_deref();
+        for dir in &options.directories {
+            let root = base.map_or_else(|| PathBuf::from(dir), |base| base.join(dir));
+            write_index(&root, base, options, algorithm, out)?;
+        }
+    } else {
+        traverse(options, out)?;
+    }
+    out.flush()
 }
 
 fn checksum_diff(
@@ -628,9 +584,18 @@ method to do this will be implemented in the future.")
         relative_to,
     };
 
-    if let Some(algorithm) = &options.checksum {
-        checksum_rayon(&options, algorithm);
+    let result = if options.live_print {
+        run(&options, &mut io::stdout())
     } else {
-        traverse(options);
+        run(
+            &options,
+            &mut BufWriter::with_capacity(128 * 1024, io::stdout().lock()),
+        )
+    };
+    if let Err(err) = result {
+        if err.kind() != io::ErrorKind::BrokenPipe {
+            eprintln!("jw: {err}");
+            exit(2);
+        }
     }
 }

@@ -1,16 +1,10 @@
-use std::fmt::Write;
+use std::cell::Cell;
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{self, Read};
+use std::path::Path;
 
-pub use md5::{Context as Md5Context, Digest as Md5Digest};
-
-use sha2::Digest as ShaDigest;
-pub use sha2::{Sha224, Sha256, Sha384, Sha512};
-
-pub use xxhash_rust::xxh3::Xxh3Default; // <3
-
-use memmap3::Mmap;
-
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+use xxhash_rust::xxh3::{xxh3_128, Xxh3Default};
 
 #[derive(Debug, Clone)]
 pub enum HashAlgorithm {
@@ -52,181 +46,164 @@ impl From<&String> for HashAlgorithm {
     }
 }
 
-macro_rules! hash_file {
-    ($algo:expr, $path:expr) => {
-        match $algo {
-            HashAlgorithm::Xxh3 => hash_file::<Xxh3Default>($path),
-            HashAlgorithm::Blake3 => hash_file_blake3($path),
-            HashAlgorithm::Sha224 => hash_file::<Sha224>($path),
-            HashAlgorithm::Sha256 => hash_file::<Sha256>($path),
-            HashAlgorithm::Sha384 => hash_file::<Sha384>($path),
-            HashAlgorithm::Sha512 => hash_file::<Sha512>($path),
-            HashAlgorithm::Md5 => hash_file::<Md5Context>($path),
-        }
-    };
+const CHUNK_SIZE: usize = 128 * 1024;
+const BLAKE3_CHUNK_SIZE: usize = 1024 * 1024;
+
+thread_local! {
+    static BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-/// Special-case file hashing for BLAKE3 so we can use update_mmap_rayon when appropriate.
-pub fn hash_file_blake3(path: &String) -> std::io::Result<String> {
-    // Open and get size as you already do
+pub fn hash_file(algorithm: &HashAlgorithm, path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
-    let _ = file.seek(SeekFrom::End(0));
-    let file_size = file.stream_position().unwrap_or(0);
-    let _ = file.seek(SeekFrom::Start(0));
-
-    // Threshold to switch to multithreaded update; tune for your CPU/dataset.
-    // The blake3 crate notes update_rayon tends to be slower under ~128 KiB.
-    const RAYON_THRESHOLD: u64 = 128 * 1024; // 128 KiB
-
-    let mut hasher = blake3::Hasher::new();
-
-    if file_size >= RAYON_THRESHOLD {
-        // update_mmap_rayon requires `mmap` + `rayon` features on the crate.
-        // It will memory-map and use a rayon-based internal strategy.
-        // It returns a Result<&mut Hasher, std::io::Error>
-        hasher.update_mmap_rayon(path)?;
-    } else {
-        // small files: map where helpful; otherwise single-thread update
-        let mmap = unsafe { Mmap::map(&file)? };
-        // let mut hh = Xxh3Default::create();
-        // hh.update(input);
-        hasher.update(&mmap);
-    }
-
-    Ok(hexlify(hasher.finalize().as_bytes().to_vec()))
-}
-
-pub fn hash_file<H: Hasher>(path: &String) -> std::io::Result<String> {
-    let mut file = File::open(path)?;
-    let mut hasher = H::create();
-
-    let _ = file.seek(SeekFrom::End(0));
-    let file_size = file.stream_position().ok().unwrap();
-    let _ = file.seek(SeekFrom::Start(0));
-
-    if file_size > (1024*1024)*20 {
-        let mmap = unsafe { Mmap::map(&file)? };
-        hasher.update(&mmap);
-    } 
-
-    // Read in 128kb chunks
-    else {
-        let mut reader = BufReader::new(file);
-        let mut buffer = vec![0; 128*1024];
-
-        while let Ok(bytes_read) = reader.read(&mut buffer) {
-            if bytes_read == 0 {
-                break;
-            }
-
-            hasher.update(&buffer[..bytes_read]);
+    BUFFER.with(|slot| {
+        // Rayon may run another file hash on this worker during update_rayon.
+        // Take ownership instead of holding a thread-local borrow across it.
+        let mut buffer = slot.take();
+        let size = match algorithm {
+            HashAlgorithm::Blake3 => BLAKE3_CHUNK_SIZE,
+            _ => CHUNK_SIZE,
+        };
+        if buffer.len() < size {
+            buffer.resize(size, 0);
         }
-    }
-
-    Ok(hexlify(hasher.finalize()))
-}
-
-pub trait Hasher {
-    fn update(&mut self, data: &[u8]);
-    fn finalize(self) -> Vec<u8>;
-    fn create() -> Self;
-}
-
-impl Hasher for Xxh3Default {
-    fn update(&mut self, data: &[u8]) {
-        self.update(data);
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        Xxh3Default::digest128(&self).to_ne_bytes().to_vec()
-    }
-
-    fn create() -> Self {
-        Xxh3Default::default()
-    }
-}
-
-impl Hasher for Sha224 {
-    fn update(&mut self, data: &[u8]) {
-        ShaDigest::update(self, data);
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        ShaDigest::finalize(self).to_vec()
-    }
-
-    fn create() -> Self {
-        Sha224::default()
-    }
-}
-
-impl Hasher for Sha256 {
-    fn update(&mut self, data: &[u8]) {
-        ShaDigest::update(self, data);
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        ShaDigest::finalize(self).to_vec()
-    }
-
-    fn create() -> Self {
-        Sha256::default()
-    }
-}
-
-impl Hasher for Sha384 {
-    fn update(&mut self, data: &[u8]) {
-        ShaDigest::update(self, data);
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        ShaDigest::finalize(self).to_vec()
-    }
-
-    fn create() -> Self {
-        Sha384::default()
-    }
-}
-
-impl Hasher for Sha512 {
-    fn update(&mut self, data: &[u8]) {
-        ShaDigest::update(self, data);
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        ShaDigest::finalize(self).to_vec()
-    }
-
-    fn create() -> Self {
-        Sha512::default()
-    }
-}
-
-impl Hasher for Md5Context {
-    fn update(&mut self, data: &[u8]) {
-        Md5Context::consume(self, data)
-    }
-
-    fn finalize(self) -> Vec<u8> {
-        Md5Context::compute(self).0.to_vec()
-    }
-
-    fn create() -> Self {
-        Md5Context::new()
-    }
-}
-
-pub fn hexlify(digest: Vec<u8>) -> String {
-    digest.iter().fold(String::new(), |mut acc, b| {
-        write!(acc, "{:02x}", b).unwrap();
-        acc
+        let result = hash_reader(algorithm, &mut file, &mut buffer[..size]);
+        slot.set(buffer);
+        result
     })
 }
 
-pub fn get_random_bytes(count: usize) -> Vec<u8> {
-    let file = File::open("/dev/urandom").unwrap();
-    let mut reader = BufReader::new(file);
-    let mut buffer = vec![0; count];
-    let _ = reader.read_exact(&mut buffer);
-    buffer
+fn hash_reader(
+    algorithm: &HashAlgorithm,
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+) -> io::Result<String> {
+    let first = read_chunk(reader, buffer)?;
+    let input = &buffer[..first];
+    let digest = match algorithm {
+        // jw manifests store the native-endian bytes, not the numeric hex value.
+        HashAlgorithm::Xxh3 if first < buffer.len() => hex(&xxh3_128(input).to_ne_bytes()),
+        HashAlgorithm::Xxh3 => {
+            let mut hasher = Xxh3Default::default();
+            feed(reader, buffer, first, |chunk| hasher.update(chunk))?;
+            hex(&hasher.digest128().to_ne_bytes())
+        }
+        HashAlgorithm::Blake3 if first < CHUNK_SIZE && first < buffer.len() => {
+            hex(blake3::hash(input).as_bytes())
+        }
+        HashAlgorithm::Blake3 => {
+            let mut hasher = blake3::Hasher::new();
+            feed(reader, buffer, first, |chunk| {
+                // BLAKE3 recommends serial updates below 128 KiB on x86_64.
+                if chunk.len() >= CHUNK_SIZE {
+                    hasher.update_rayon(chunk);
+                } else {
+                    hasher.update(chunk);
+                }
+            })?;
+            hex(hasher.finalize().as_bytes())
+        }
+        HashAlgorithm::Sha224 => sha::<Sha224>(reader, buffer, first)?,
+        HashAlgorithm::Sha256 => sha::<Sha256>(reader, buffer, first)?,
+        HashAlgorithm::Sha384 => sha::<Sha384>(reader, buffer, first)?,
+        HashAlgorithm::Sha512 => sha::<Sha512>(reader, buffer, first)?,
+        HashAlgorithm::Md5 => {
+            let mut hasher = md5::Context::new();
+            feed(reader, buffer, first, |chunk| hasher.consume(chunk))?;
+            hex(&hasher.compute().0)
+        }
+    };
+    Ok(digest)
+}
+
+fn sha<D: Digest>(reader: &mut impl Read, buffer: &mut [u8], first: usize) -> io::Result<String> {
+    let mut hasher = D::new();
+    feed(reader, buffer, first, |chunk| hasher.update(chunk))?;
+    Ok(hex(&hasher.finalize()))
+}
+
+fn feed(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    mut len: usize,
+    mut update: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    while len != 0 {
+        update(&buffer[..len]);
+        if len < buffer.len() {
+            break;
+        }
+        len = read_chunk(reader, buffer)?;
+    }
+    Ok(())
+}
+
+// Only EOF, not a short read, means the buffer contains the last chunk.
+fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut len = 0;
+    while len < buffer.len() {
+        match reader.read(&mut buffer[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(len)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(DIGITS[(byte >> 4) as usize] as char);
+        output.push(DIGITS[(byte & 15) as usize] as char);
+    }
+    output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailOnce(Option<io::ErrorKind>);
+
+    impl Read for FailOnce {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            match self.0.take() {
+                Some(kind) => Err(kind.into()),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn short_reads_and_interruptions_do_not_truncate_hashes() {
+        let mut reader = b"a"
+            .as_slice()
+            .chain(FailOnce(Some(io::ErrorKind::Interrupted)))
+            .chain(b"bc".as_slice());
+        let hash = hash_reader(&HashAlgorithm::Md5, &mut reader, &mut [0; 8]).unwrap();
+        assert_eq!(hash, "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[test]
+    fn errors_after_a_full_chunk_abort_the_hash() {
+        let mut reader = b"abc"
+            .as_slice()
+            .chain(FailOnce(Some(io::ErrorKind::PermissionDenied)));
+        let err = hash_reader(&HashAlgorithm::Xxh3, &mut reader, &mut [0; 3]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn xxh3_preserves_native_byte_order_across_the_streaming_boundary() {
+        let input = vec![0xa5; CHUNK_SIZE + 1];
+        let mut buffer = vec![0; CHUNK_SIZE];
+        for len in [CHUNK_SIZE - 1, CHUNK_SIZE, CHUNK_SIZE + 1] {
+            let mut bytes = &input[..len];
+            let expected = hex(&xxh3_128(bytes).to_ne_bytes());
+            let hash = hash_reader(&HashAlgorithm::Xxh3, &mut bytes, &mut buffer).unwrap();
+            assert_eq!(hash, expected);
+        }
+    }
 }
