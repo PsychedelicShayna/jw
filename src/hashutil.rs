@@ -74,19 +74,23 @@ thread_local! {
 }
 
 pub fn hash_file(algorithm: &HashAlgorithm, path: &Path) -> io::Result<String> {
-    let use_blake3 = match algorithm {
-        HashAlgorithm::Blake3 => true,
+    let mapped_threshold = match algorithm {
+        HashAlgorithm::Blake3 => Some(BLAKE3_CHUNK_SIZE as u64),
         #[cfg(feature = "eval")]
-        HashAlgorithm::Hybrid => true,
-        _ => false,
+        HashAlgorithm::Hybrid => Some(BLAKE3_CHUNK_SIZE as u64),
+        #[cfg(feature = "eval")]
+        HashAlgorithm::Hybrid3 => Some(64 * 1024 * 1024),
+        _ => None,
     };
-    if use_blake3 && path.metadata()?.len() >= BLAKE3_CHUNK_SIZE as u64 {
-        let digest = blake3::Hasher::new().update_mmap_rayon(path)?.finalize();
-        #[cfg(feature = "eval")]
-        if matches!(algorithm, HashAlgorithm::Hybrid) {
-            return Ok(format!("03{}", digest.to_hex()));
+    if let Some(limit) = mapped_threshold {
+        if path.metadata()?.len() >= limit {
+            let digest = blake3::Hasher::new().update_mmap_rayon(path)?.finalize();
+            #[cfg(feature = "eval")]
+            if !matches!(algorithm, HashAlgorithm::Blake3) {
+                return Ok(format!("03{}", digest.to_hex()));
+            }
+            return Ok(hex(digest.as_bytes()));
         }
-        return Ok(hex(digest.as_bytes()));
     }
     let mut file = File::open(path)?;
     BUFFER.with(|slot| {
@@ -104,18 +108,47 @@ pub fn hash_file(algorithm: &HashAlgorithm, path: &Path) -> io::Result<String> {
         if buffer.len() < size {
             buffer.resize(size, 0);
         }
-        let result = hash_reader(algorithm, &mut file, &mut buffer[..size]);
+        let result = hash_open_file(algorithm, &mut file, &mut buffer[..size]);
         slot.set(buffer);
         result
     })
 }
 
+fn hash_open_file(
+    algorithm: &HashAlgorithm,
+    file: &mut File,
+    buffer: &mut [u8],
+) -> io::Result<String> {
+    let first = read_chunk(file, buffer)?;
+    // Only query metadata after filling the buffer: most files need no stat.
+    if first == buffer.len()
+        && matches!(algorithm, HashAlgorithm::Xxh3)
+        && file.metadata()?.len() >= 128 * 1024 * 1024
+    {
+        // As with BLAKE3's mapped path, input files must remain stable during
+        // indexing. Use the opened descriptor rather than looking up the path again.
+        let map = unsafe { memmap2::Mmap::map(&*file)? };
+        return Ok(hex(&xxh3_128(&map).to_ne_bytes()));
+    }
+    finish_hash(algorithm, file, buffer, first)
+}
+
+#[cfg(test)]
 fn hash_reader(
     algorithm: &HashAlgorithm,
     reader: &mut impl Read,
     buffer: &mut [u8],
 ) -> io::Result<String> {
     let first = read_chunk(reader, buffer)?;
+    finish_hash(algorithm, reader, buffer, first)
+}
+
+fn finish_hash(
+    algorithm: &HashAlgorithm,
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    first: usize,
+) -> io::Result<String> {
     // Decide from bytes already read, never from discovery order or worker load.
     #[cfg(feature = "eval")]
     let selected = match algorithm {

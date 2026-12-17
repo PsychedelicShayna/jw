@@ -100,6 +100,8 @@ Index records contain a fixed-width lowercase hex digest followed immediately
 by a UTF-8 path and a newline. The default XXH3-128 digest occupies 32 hex digits.
 Paths containing a newline or ending in a carriage return cannot be represented.
 Read failures are errors; check the exit status before keeping a new index.
+Index stable trees: large XXH3 and BLAKE3 inputs can be memory-mapped.
+Modifying or truncating them during a scan can invalidate the mapping.
 See `jw --help` for algorithms and more examples.
 
 ## Testing
@@ -117,7 +119,7 @@ only on size, not worker timing or other files, so two independent walks agree.
 | --- | --- | --- |
 | `hybrid` | XXH32 | BLAKE3 |
 | `hybrid-reverse` | BLAKE3 | XXH32 |
-| `hybrid3` | BLAKE3 | XXH3-128 |
+| `hybrid3` | BLAKE3 | XXH3-128 below 64 MiB, parallel BLAKE3 otherwise |
 
 Experimental records use a two-digit algorithm tag (`01` XXH32, `02` XXH3,
 `03` BLAKE3) and a digest right-padded with zeros to 64 hex digits. Padding

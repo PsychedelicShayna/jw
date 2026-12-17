@@ -295,6 +295,7 @@ dependencies = [
  "clap",
  "jwalk",
  "md5",
+ "memmap2",
  "rayon",
  "sha2",
  "tempfile",

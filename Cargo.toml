@@ -24,6 +24,7 @@ eval = ["xxhash-rust/xxh32"]
 blake3 = { version = "1.8.4", features = ["rayon", "mmap"] }
 clap = { version = "4.5.17" }
 jwalk = "0.8.1"
+memmap2 = "0.9"
 md5 = "0.7.0"
 rayon = "1.10.0"
 sha2 = "0.10.8"
