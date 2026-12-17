@@ -25,6 +25,8 @@ https://github.com/user-attachments/assets/f27bda63-a97f-441f-be86-2514fdc64d37
 
 ## Performance
 
+Default output is buffered; `--live` trades throughput for immediate results. Traversal uses directory-entry types for counts and filters, following symlinks for classification. Checksums reuse read buffers across files and hash independent files in parallel. The default index still uses the original XXH3-128 byte order.
+
 To give you a rough idea of the performance, JWalk was capable of traversing thorugh 492 GB worth of files in **3 seconds**. That's all it takes, three seconds and you can already grep for file paths.
 
 As for Xxh3 combined with JWalk, it was capable of hashing 7.2GB across more than 10,000 files, in **500 milliseconds**. Yes, it's that fast. Stupid fast.
